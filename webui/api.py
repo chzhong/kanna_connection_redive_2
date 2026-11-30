@@ -24,10 +24,12 @@ from ..clanbattle import (
     clanbattle_pool,
     notice_update_time,
 )
-from ..clanbattle.model import ClanBattle, ClanbattleItem, PrioritizedQueryItem
+from ..clanbattle.model import ClanBattle, ClanbattleItem, PrioritizedQueryItem, entry_lock_for
 from ..util.auto_boss import clan_boss_info
 from ..clanbattle.base import clanbattle_report, cuidao
 from ..clanbattle.boss_notice import BOSS_NOTICE_NAMES
+from ..clanbattle.entry_tracker import EntryTracker
+from ..clanbattle.recovery_notice import DEFAULT_RECOVERY_DETAIL, DEFAULT_RECOVERY_STATUS
 from ..database.dal import CookieCache, SLDao, pcr_sqla
 from ..database.models import (
     Account,
@@ -1852,6 +1854,10 @@ async def update_clan_member_role(
     return {"message": "成员权限已更新", "role": role_name(target_level)}
 
 
+async def active_challenges(group_id: int):
+    return EntryTracker.restore(await pcr_sqla.get_battle_entries(group_id)).active_entries()
+
+
 @api_app.get("/groups/{group_id}/operations")
 async def clan_operations(
     group_id: int, token: CookieCache = Depends(verify_cookie)
@@ -1876,6 +1882,7 @@ async def clan_operations(
                 )
             )
     current = clanbattle_info.get(group_id)
+    recovery = await pcr_sqla.get_monitor_recovery(group_id)
     analytics = await build_clan_analytics(group_id)
     names = {member.pcrid: member.name for member in analytics.members}
     kpis = await pcr_sqla.get_kpis(group_id)
@@ -1884,6 +1891,8 @@ async def clan_operations(
         role_level=level,
         can_operate=level >= ROLE_FOREMAN,
         boss_notice_level=await pcr_sqla.get_boss_notice_level(group_id),
+        recovery_status_mode=recovery.status_mode if recovery else DEFAULT_RECOVERY_STATUS,
+        recovery_detail_mode=recovery.detail_mode if recovery else DEFAULT_RECOVERY_DETAIL,
         monitor=MonitorStateInfo(
             running=bool(current and current.loop_check),
             operator_id=current.monitor_user_id if current else None,
@@ -1909,6 +1918,7 @@ async def clan_operations(
         subscribe_count=len(await pcr_sqla.get_notice(NoticeType.subscribe.value, group_id)),
         apply_count=len(await pcr_sqla.get_notice(NoticeType.apply.value, group_id)),
         tree_count=len(await pcr_sqla.get_notice(NoticeType.tree.value, group_id)),
+        challenge_count=len(await active_challenges(group_id)),
     ).dict()
 
 
@@ -1922,6 +1932,18 @@ async def update_boss_notice(
         "boss_notice_level": form.level,
         "message": f"本群首领通报已设为{form.level}级（{BOSS_NOTICE_NAMES[form.level]}）",
     }
+
+
+@api_app.put("/groups/{group_id}/monitor/recovery-notice")
+async def update_recovery_notice(
+    group_id: int, form: RecoveryNoticeForm, token: CookieCache = Depends(verify_cookie)
+):
+    await require_group_role(group_id, token, ROLE_FOREMAN)
+    modes = form.dict(exclude_none=True)
+    if not modes:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "请选择至少一项恢复通报设置")
+    await pcr_sqla.set_monitor_recovery_modes(group_id, **modes)
+    return {"message": "恢复监控通报设置已保存"}
 
 
 @api_app.post("/groups/{group_id}/monitor/start")
@@ -1949,23 +1971,31 @@ async def start_clan_monitor(
     group = await connected_group(group_id)
     if not group:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "机器人未连接该群")
-    current = clanbattle_info.setdefault(group_id, ClanBattle(group_id))
-    try:
-        await current.init(
-            await query(account), account_owner, group["self_id"], account=account
-        )
-    except Exception:
+
+    async def start_monitor():
+        # Initialize and mutate the entry tracker on the same loop as QQ and polling.
+        if group_id not in clanbattle_info:
+            clanbattle_info[group_id] = ClanBattle(group_id)
+        current = clanbattle_info[group_id]
         try:
             await current.init(
-                await query(account, True), account_owner, group["self_id"], account=account
+                await query(account), account_owner, group["self_id"], account=account
             )
-        except Exception as error:
-            logger.error(traceback.format_exc())
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, f"监控启动失败：{error}")
-    loop_num = current.loop_num
-    await clanbattle_pool.add_task(
-        PrioritizedQueryItem(data=ClanbattleItem(current, loop_num))
-    )
+        except Exception:
+            try:
+                await current.init(
+                    await query(account, True), account_owner, group["self_id"], account=account
+                )
+            except Exception as error:
+                logger.error(traceback.format_exc())
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, f"监控启动失败：{error}")
+        loop_num = current.loop_num
+        await clanbattle_pool.add_task(
+            PrioritizedQueryItem(data=ClanbattleItem(current, loop_num))
+        )
+        return loop_num
+
+    loop_num = await clanbattle_pool.on_monitor_loop(start_monitor)
     group_name = await group_display_name(group_id)
     await publish_group_notification(
         group_id,
@@ -2045,6 +2075,37 @@ async def clear_clan_notices(
         f"/{group_id}/noticetable",
     )
     return {"message": "通知已清理"}
+
+
+async def remove_group_challenges(group_id: int, entry_id: Optional[str]):
+    # After a restart there may be a saved state but no monitor object yet.
+    async with entry_lock_for(group_id):
+        current = clanbattle_info.get(group_id)
+        if current is None:
+            entries = EntryTracker.restore(await pcr_sqla.get_battle_entries(group_id))
+            removed = entries.clear_entries(entry_id)
+            if removed:
+                await pcr_sqla.save_battle_entries(group_id, entries.dump())
+            return len(removed)
+    return await current.clear_challenges(entry_id)
+
+
+@api_app.delete("/groups/{group_id}/challenges")
+async def clear_clan_challenges(
+    group_id: int,
+    entry_id: Optional[str] = Query(default=None, max_length=32, regex=r"^[0-9a-f]{32}$"),
+    token: CookieCache = Depends(verify_cookie),
+):
+    await require_group_role(group_id, token, ROLE_FOREMAN)
+    removed = await clanbattle_pool.on_monitor_loop(remove_group_challenges, group_id, entry_id)
+    if entry_id is not None and not removed:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "这条挑战记录已结束或清除")
+    if removed:
+        notice_versions[group_id] = notice_versions.get(group_id, 0) + 1
+    return {
+        "removed": removed,
+        "message": f"已清除 {removed} 条挑战记录" if removed else "没有正在挑战的记录",
+    }
 
 
 @api_app.put("/groups/{group_id}/kpi")
@@ -2172,6 +2233,8 @@ async def clan_notice(
     response.user_id = user_id
     web_user = await pcr_sqla.web_query_user(user_id)
     response.priority = effective_web_priority(user_id, web_user)
+    response.can_clear_challenges = member.priority >= ROLE_FOREMAN
+    response.challenges = [ChallengeEntryInfo(**entry) for entry in await active_challenges(group_id)]
     if subscribe := await pcr_sqla.get_notice(NoticeType.subscribe.value, group_id):
         response.subscribe = subscribe
     if apply := await pcr_sqla.get_notice(NoticeType.apply.value, group_id):
@@ -2413,17 +2476,22 @@ async def renew_notice(
     async def notice_generator():
         last_notice_time = int(time.time())
         last_notice_version = notice_versions.get(group_id, 0)
+        last_challenges = None
         while True:
             await asyncio.sleep(10)
             update_timestamp = notice_update_time.get(group_id, 0)
             current_notice_version = notice_versions.get(group_id, 0)
+            challenges = await active_challenges(group_id)
             if (
                 update_timestamp > last_notice_time
                 or current_notice_version != last_notice_version
+                or challenges != last_challenges
             ):
-                yield json.dumps(await clan_notice(group_id, token, member))
+                response = await clan_notice(group_id, token, member)
+                last_challenges = response["challenges"]
                 last_notice_time = update_timestamp
                 last_notice_version = current_notice_version
+                yield json.dumps(response)
 
     return EventSourceResponse(content=notice_generator())
 

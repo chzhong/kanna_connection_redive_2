@@ -17,6 +17,7 @@ from .models import (
     ClanBattleKPI,
     ClanBattleMember,
     ClanBattleSettings,
+    ClanMonitorRecovery,
     CookieCache,
     DataBase,
     GrandDefenceCache,
@@ -222,6 +223,41 @@ class SQALA:
         async with self.async_session() as session:
             async with session.begin():
                 await session.execute(statement)
+
+    async def get_monitor_recovery(self, group_id: int):
+        async with self.async_session() as session:
+            return await session.get(ClanMonitorRecovery, group_id)
+
+    async def set_monitor_recovery_modes(self, group_id: int, **modes):
+        statement = sqlite_insert(ClanMonitorRecovery).values(group_id=group_id, **modes)
+        statement = statement.on_conflict_do_update(
+            index_elements=[ClanMonitorRecovery.group_id], set_=modes
+        )
+        async with self.async_session() as session:
+            async with session.begin():
+                await session.execute(statement)
+
+    async def save_monitor_checkpoint(self, group_id: int, period_key: str, checked_at: int, snapshot: str):
+        checkpoint = {"period_key": period_key, "checked_at": checked_at, "snapshot": snapshot}
+        statement = sqlite_insert(ClanMonitorRecovery).values(group_id=group_id, **checkpoint)
+        statement = statement.on_conflict_do_update(
+            index_elements=[ClanMonitorRecovery.group_id], set_=checkpoint,
+            where=ClanMonitorRecovery.checked_at <= checked_at,
+        )
+        async with self.async_session() as session:
+            async with session.begin():
+                await session.execute(statement)
+
+    async def get_recovered_records(self, group_id: int, checked_at: int, restarted_at: int):
+        async with self.async_session() as session:
+            result = await session.execute(
+                select(RecordDao).where(
+                    RecordDao.group_id == group_id,
+                    RecordDao.time > checked_at,
+                    RecordDao.time <= restarted_at,
+                ).order_by(RecordDao.time, RecordDao.id)
+            )
+            return result.scalars().all()
 
     async def add_record(self, dao_list: List[RecordDao]):
         async with self.async_session() as session:

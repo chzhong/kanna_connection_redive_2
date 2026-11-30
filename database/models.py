@@ -251,6 +251,15 @@ class ClanBattleSettings(DataBase, table=True):
     boss_notice_level: int = Field(default=0)
 
 
+class ClanMonitorRecovery(DataBase, table=True):
+    group_id: int = Field(primary_key=True)
+    status_mode: int = Field(default=1)
+    detail_mode: int = Field(default=3)
+    period_key: str = Field(default="")
+    checked_at: int = Field(default=0)
+    snapshot: str = Field(default="")
+
+
 class CookieCache(DataBase, table=True):
     __table_args__ = {"keep_existing": True}
     token: str = Field(primary_key=True, title="token")

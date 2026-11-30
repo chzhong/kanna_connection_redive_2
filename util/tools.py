@@ -74,6 +74,15 @@ async def anywhere_send(msg: str, group_id: int, self_id: Optional[int] = None):
             return
 
 
+async def send_record_forward(lines: List[str], group_id: int, self_id: int):
+    nodes = [
+        {"type": "node", "data": {"name": "恢复监控 · 出刀详情", "uin": str(self_id),
+                                  "content": [{"type": "text", "data": {"text": line}}]}}
+        for line in lines
+    ]
+    await get_bot().send_group_forward_msg(self_id=self_id, group_id=group_id, messages=nodes)
+
+
 def name2id(name: str) -> Tuple[List[int], str]:
     if name == "所有":
         return [-1], ""

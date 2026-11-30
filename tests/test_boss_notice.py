@@ -93,6 +93,7 @@ class BossNoticePollTest(unittest.IsolatedAsyncioTestCase):
         clan.refresh_boss = AsyncMock()
         clan.record_change = AsyncMock(return_value=[SimpleNamespace(lap_num=30, order_num=5)])
         clan.reconcile_damage = AsyncMock()
+        clan.finish_recovery_poll = AsyncMock()
         clan.general_boss = lambda: "当前首领状态"
         clan.notice_dao, clan.notice_subscribe, clan.notice_tree, clan.notice_fighter = ["出刀"], ["预约"], ["下树"], []
         pool = SimpleNamespace(add_task=AsyncMock())

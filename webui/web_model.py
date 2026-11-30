@@ -2,6 +2,9 @@ from typing import List, Optional
 from pydantic import BaseModel, Field, conint
 
 from ..clanbattle.boss_notice import BossNoticeLevel
+from ..clanbattle.recovery_notice import (
+    DEFAULT_RECOVERY_DETAIL, DEFAULT_RECOVERY_STATUS, RecoveryDetailMode, RecoveryStatusMode,
+)
 from ..database.models import NoticeCache
 
 
@@ -244,6 +247,11 @@ class BossNoticeForm(BaseModel):
     level: conint(strict=True, ge=BossNoticeLevel.MANUAL, le=BossNoticeLevel.KILL)
 
 
+class RecoveryNoticeForm(BaseModel):
+    status_mode: Optional[conint(strict=True, ge=RecoveryStatusMode.OFF, le=RecoveryStatusMode.ALWAYS)] = None
+    detail_mode: Optional[conint(strict=True, ge=RecoveryDetailMode.OFF, le=RecoveryDetailMode.EACH)] = None
+
+
 class MonitorStateInfo(BaseModel):
     running: bool = False
     operator_id: Optional[int] = None
@@ -279,12 +287,15 @@ class ClanOperationsResponse(BaseModel):
     role_level: int = 1
     can_operate: bool = False
     boss_notice_level: int = 0
+    recovery_status_mode: int = DEFAULT_RECOVERY_STATUS
+    recovery_detail_mode: int = DEFAULT_RECOVERY_DETAIL
     monitor: MonitorStateInfo = Field(default_factory=MonitorStateInfo)
     accounts: List[OperationAccountInfo] = Field(default_factory=list)
     kpis: List[KpiInfo] = Field(default_factory=list)
     subscribe_count: int = 0
     apply_count: int = 0
     tree_count: int = 0
+    challenge_count: int = 0
 
 
 class AnalyticsMemberInfo(BaseModel):
@@ -388,12 +399,21 @@ class DashboardResponse(BaseModel):
     day_num: int = 0
 
 
+class ChallengeEntryInfo(BaseModel):
+    id: str
+    boss: int
+    lap: int
+    time: int
+
+
 class NoticeResponse(BaseModel):
     priority: int = 0
     user_id: int = 1791800364
     subscribe: List[NoticeCache] = []
     apply: List[NoticeCache] = []
     tree: List[NoticeCache] = []
+    challenges: List[ChallengeEntryInfo] = Field(default_factory=list)
+    can_clear_challenges: bool = False
 
 
 class DaoInfo(BaseModel):

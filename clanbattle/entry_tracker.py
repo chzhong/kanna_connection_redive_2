@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime, timezone, timedelta
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 
 class EntryTracker:
@@ -16,6 +17,16 @@ class EntryTracker:
                 self.bosses = data['bosses']
                 self.settled = data.get('settled', [])
                 self.defeated = set(data.get('defeated', []))
+                for boss, state in self.bosses.items():
+                    for index, entry in enumerate(state["entries"]):
+                        if not entry.get("id"):
+                            # Old snapshots have only time/lap; make repeated reads stable.
+                            identity = f"kcrr/{period}/{boss}/{index}/{entry['lap']}/{entry['time']}"
+                            entry["id"] = uuid5(NAMESPACE_URL, identity).hex
+
+    @classmethod
+    def restore(cls, saved):
+        return cls(json.loads(saved)["period"], saved) if saved else cls("")
 
     def dump(self):
         return json.dumps({'period': self.period, 'bosses': self.bosses,
@@ -44,7 +55,7 @@ class EntryTracker:
         state = self.bosses.setdefault(str(boss), {'lap': lap, 'count': 0, 'entries': []})
         previous = state['count'] if state['lap'] == lap else 0
         added = max(0, count - previous)
-        state['entries'].extend([{'lap': lap, 'time': now} for _ in range(added)])
+        state['entries'].extend({'id': uuid4().hex, 'lap': lap, 'time': now} for _ in range(added))
         # A fall in the game's rolling count is not a settlement.
         state.update(lap=lap, count=count)
         return bool(added)
@@ -59,6 +70,25 @@ class EntryTracker:
 
     def active_bosses(self):
         return [int(boss) for boss, state in self.bosses.items() if state['entries']]
+
+    def active_entries(self):
+        return sorted(
+            (dict(entry, boss=int(boss)) for boss, state in self.bosses.items() for entry in state["entries"]),
+            key=lambda entry: (entry["boss"], entry["time"]),
+        )
+
+    def clear_entries(self, entry_id=None):
+        removed = []
+        for boss, state in self.bosses.items():
+            keep = []
+            for entry in state["entries"]:
+                if entry_id is None or entry["id"] == entry_id:
+                    removed.append(dict(entry, boss=int(boss)))
+                else:
+                    keep.append(entry)
+            state["entries"] = keep
+        # Keep each boss's observed count: the same rolling count must not re-add cleared entries.
+        return removed
 
     def describe(self, boss, now):
         entries = self.bosses.get(str(boss), {}).get('entries', [])
