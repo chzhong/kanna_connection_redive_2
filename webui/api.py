@@ -18,6 +18,7 @@ from hoshino.modules.priconne.chara import fromid
 from hoshino.modules.priconne._pcr_data import CHARA_NAME
 
 from ..util.tools import daoflag2str, anywhere_send
+from ..util.clan_identity import group_players, record_order, records_by_player
 
 from ..clanbattle import (
     clanbattle_info,
@@ -30,7 +31,7 @@ from ..clanbattle.base import clanbattle_report, cuidao
 from ..clanbattle.boss_notice import BOSS_NOTICE_NAMES
 from ..clanbattle.entry_tracker import EntryTracker
 from ..clanbattle.recovery_notice import DEFAULT_RECOVERY_DETAIL, DEFAULT_RECOVERY_STATUS
-from ..database.dal import CookieCache, SLDao, pcr_sqla
+from ..database.dal import CookieCache, LoginLinkConflict, SLDao, pcr_sqla
 from ..database.models import (
     Account,
     ArenaSetting,
@@ -1703,6 +1704,7 @@ async def clan_management(
     group_id: int, token: CookieCache = Depends(verify_cookie)
 ):
     operator_level, _, _ = await require_group_role(group_id, token)
+    operator_id = int(token.user_id)
     live_members, live_group = await live_group_members(group_id)
     local_members = {
         member.user_id: member for member in await pcr_sqla.get_group_member(group_id)
@@ -1726,12 +1728,10 @@ async def clan_management(
     accounts_by_user = defaultdict(list)
     for account in accounts:
         accounts_by_user[account.user_id].append(account)
-    record_summary = defaultdict(lambda: {"dao": 0.0, "last": 0})
-    for record in await pcr_sqla.get_all_records(group_id):
-        record_summary[record.pcrid]["dao"] += dao_weight(record.flag)
-        record_summary[record.pcrid]["last"] = max(
-            record_summary[record.pcrid]["last"], record.time
-        )
+    manual_by_user = defaultdict(set)
+    for link in await pcr_sqla.get_clan_player_links(group_id, user_ids):
+        manual_by_user[link.user_id].add(link.viewer_id)
+    players = await group_players(pcr_sqla, group_id, await pcr_sqla.get_all_records(group_id))
 
     member_rows = []
     for member in source_members:
@@ -1746,8 +1746,12 @@ async def clan_management(
                 qq_level,
                 ROLE_FOREMAN if delegated else ROLE_EMPLOYEE,
             )
-        account = accounts_by_user.get(member_id, [None])[0]
-        record = record_summary.get(account.viewer_id if account else 0, {"dao": 0, "last": 0})
+        links = players.linked(accounts_by_user[member_id], manual_by_user[member_id])
+        # Keep the previous response fields for an older frontend, but only for an in-group login.
+        login_link = next((link for link in links if link["source"] == "login"), None)
+        platform = next((account.platform for account in accounts_by_user[member_id]
+                         if login_link and str(account.viewer_id) == login_link["viewer_id"]
+                         and (players.platform is None or account.platform == players.platform)), None)
         member_rows.append(
             ClanMemberInfo(
                 user_id=member_id,
@@ -1759,14 +1763,16 @@ async def clan_management(
                 delegated=delegated,
                 join_time=int(member.get("join_time") or 0),
                 last_sent_time=int(member.get("last_sent_time") or 0),
-                game_name=account.name if account else "",
-                viewer_id=account.viewer_id if account else None,
-                platform=account.platform if account else None,
-                dao_count=record["dao"],
-                last_dao_time=record["last"],
+                game_name=login_link["name"] if login_link else "",
+                viewer_id=int(login_link["viewer_id"]) if login_link else None,
+                platform=platform,
+                dao_count=login_link["dao_count"] if login_link else 0,
+                last_dao_time=login_link["last_dao_time"] if login_link else 0,
+                pcr_links=links,
+                can_edit_pcr_links=member_id == operator_id or operator_level >= ROLE_FOREMAN,
             )
         )
-    member_rows.sort(key=lambda item: (item.role_level, item.dao_count), reverse=True)
+    member_rows.sort(key=lambda item: -item.role_level)
     group_name = (live_group or {}).get("group_name") or await group_display_name(group_id)
     return ClanManagementResponse(
         group=GroupSummary(
@@ -1781,6 +1787,64 @@ async def clan_management(
         can_manage_roles=operator_level >= ROLE_MANAGER,
         can_operate=operator_level >= ROLE_FOREMAN,
     ).dict()
+
+
+async def require_clan_link_editor(group_id, target_user_id, token):
+    level, local, live = await require_group_role(group_id, token)
+    is_self = target_user_id == int(token.user_id)
+    if not is_self and level < ROLE_FOREMAN:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "只能修改自己的本群关联")
+    if await connected_group(group_id):
+        member = (live if is_self else None) or await bot_member_info(group_id, target_user_id)
+        if member:
+            return member
+    elif (local if is_self else await pcr_sqla.get_clan_member(group_id, target_user_id)):
+        return {}
+    raise HTTPException(status.HTTP_404_NOT_FOUND, "没有找到该群成员")
+
+
+@api_app.get("/groups/{group_id}/members/{target_user_id}/pcr-links")
+async def clan_link_candidates(
+    group_id: int, target_user_id: int, token: CookieCache = Depends(verify_cookie),
+):
+    member = await require_clan_link_editor(group_id, target_user_id, token)
+    players = await group_players(pcr_sqla, group_id, await pcr_sqla.get_all_records(group_id))
+    accounts = await pcr_sqla.query_account(target_user_id)
+    manual_ids = {link.viewer_id for link in await pcr_sqla.get_clan_player_links(group_id, [target_user_id])}
+    return {
+        "links": players.linked(accounts, manual_ids),
+        "candidates": players.candidates(accounts, manual_ids, (member.get("card"), member.get("nickname"))),
+    }
+
+
+def parse_clan_link_ids(values):
+    if len(values) > 100 or any(
+        not re.fullmatch(r"[1-9][0-9]{0,18}", value) or int(value) > 2**63 - 1
+        for value in values
+    ):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "游戏 UID 格式无效")
+    return {int(value) for value in values}
+
+
+@api_app.patch("/groups/{group_id}/members/{target_user_id}/pcr-links")
+async def update_clan_links(
+    group_id: int, target_user_id: int, form: ClanPlayerLinkForm,
+    token: CookieCache = Depends(verify_cookie),
+):
+    await require_clan_link_editor(group_id, target_user_id, token)
+    add_ids, remove_ids = parse_clan_link_ids(form.add), parse_clan_link_ids(form.remove)
+    if (not add_ids and not remove_ids) or add_ids & remove_ids:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "请选择要新增或移除的 UID，不能同时新增和移除同一个 UID")
+    if add_ids:
+        players = await group_players(pcr_sqla, group_id, await pcr_sqla.get_all_records(group_id))
+        if not add_ids <= players.players.keys():
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "只能添加本群游戏名单或战报中的 UID")
+    try:
+        await pcr_sqla.update_clan_player_links(group_id, target_user_id, add_ids, remove_ids)
+    except LoginLinkConflict as error:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(error)) from error
+    report_versions[group_id] = report_versions.get(group_id, 0) + 1
+    return {"message": "本群游戏号关联已更新"}
 
 
 @api_app.post("/groups/{group_id}/members/sync")
@@ -2256,9 +2320,10 @@ async def clan_report(
     response.can_correct_all = member.priority >= ROLE_FOREMAN
     web_user = await pcr_sqla.web_query_user(user_id)
     response.priority = effective_web_priority(user_id, web_user)
-    if info := await pcr_sqla.get_all_records(group_id):
+    records = sorted(await pcr_sqla.get_all_records(group_id), key=record_order)
+    if records:
         players, all_damage, all_score = clanbattle_report(
-            info, await pcr_sqla.get_max_dao(group_id)
+            records, await pcr_sqla.get_max_dao(group_id)
         )
         response.all = [
             DaoInfo(
@@ -2266,8 +2331,8 @@ async def clan_report(
                 damage=member[3],
                 score=member[4],
                 dao=member[2],
-                damage_rate=f"{member[3]/all_damage*100:.2f}%",
-                score_rate=f"{member[4]/all_score*100:.2f}%",
+                damage_rate=f"{member[3]/all_damage*100:.2f}%" if all_damage else "0.00%",
+                score_rate=f"{member[4]/all_score*100:.2f}%" if all_score else "0.00%",
             )
             for member in players
         ]
@@ -2285,30 +2350,36 @@ async def clan_report(
                 lap=player.lap,
                 dao_id=player.battle_log_id,
             )
-            for player in info[::-1]
+            for player in reversed(records)
         ]
-    if pcr_user := (await pcr_sqla.query_account(user_id)):
-        pcr_user = pcr_user[0]
-        response.name = pcr_user.name
-        if info := await pcr_sqla.get_player_records(pcr_user.viewer_id, 5, group_id):
-            knife = 0
-            for dao in info:
-                knife += 1 if dao.flag == 0 else 0.5
-                response.me.append(
-                    DaoInfo(
-                        dao=knife,
-                        damage=dao.damage,
-                        score=int(
-                            clan_boss_info.get_boss_rate(dao.lap, dao.boss) * dao.damage
-                        ),
-                        type=daoflag2str(dao.flag),
-                        boss=dao.boss,
-                        lap=dao.lap,
-                        date=dao.time,
-                        dao_id=dao.battle_log_id,
-                    )
-                )
-        response.me = response.me[::-1]
+    accounts = await pcr_sqla.query_account(user_id)
+    manual = await pcr_sqla.get_clan_player_links(group_id, [user_id])
+    catalog = await group_players(pcr_sqla, group_id, records)
+    links = catalog.linked(accounts, {link.viewer_id for link in manual})
+    response.linked_players = [ClanPlayerLinkInfo(**link) for link in links]
+    if len(links) == 1:
+        response.name = links[0]["name"]
+    grouped = records_by_player(records)
+    web_can_correct = response.can_correct_all or response.priority > 20
+    my_rows = []
+    for link in links:
+        knife = 0
+        for dao in grouped.get(int(link["viewer_id"]), []):
+            knife += dao_weight(dao.flag)
+            my_rows.append((record_order(dao), DaoInfo(
+                dao=knife,
+                viewer_id=link["viewer_id"],
+                name=link["name"],
+                can_correct=web_can_correct or link["source"] == "login",
+                damage=dao.damage,
+                score=int(clan_boss_info.get_boss_rate(dao.lap, dao.boss) * dao.damage),
+                type=daoflag2str(dao.flag),
+                boss=dao.boss,
+                lap=dao.lap,
+                date=dao.time,
+                dao_id=dao.battle_log_id,
+            )))
+    response.me = [row for _, row in sorted(my_rows, key=lambda item: item[0], reverse=True)]
     return response.dict()
 
 

@@ -1,3 +1,4 @@
+import json
 import time
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Union
@@ -18,6 +19,8 @@ from .models import (
     ClanBattleMember,
     ClanBattleSettings,
     ClanMonitorRecovery,
+    ClanPlayerLink,
+    ClanPlayerRoster,
     CookieCache,
     DataBase,
     GrandDefenceCache,
@@ -38,6 +41,10 @@ def pcr_date(timeStamp: int) -> datetime:
     if now.hour < 5:
         now -= timedelta(days=1)
     return now.replace(hour=5, minute=0, second=0, microsecond=0)  # 用5点做基准
+
+
+class LoginLinkConflict(ValueError):
+    pass
 
 
 class SQALA:
@@ -591,9 +598,16 @@ class SQALA:
 
     # 成员部分
     async def add_member(self, member: ClanBattleMember):
-        async with self.async_session() as session:
-            async with session.begin():
-                await session.merge(member)
+        stmt = sqlite_insert(ClanBattleMember).values(
+            group_id=member.group_id, user_id=member.user_id,
+            group_name=member.group_name, priority=member.priority,
+        )
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[ClanBattleMember.group_id, ClanBattleMember.user_id],
+            set_={"group_name": member.group_name},
+        )
+        async with self.async_session() as session, session.begin():
+            await session.execute(stmt)
 
     async def delete_member(self, group_id: int, user_id: int):
         async with self.async_session() as session:
@@ -614,6 +628,52 @@ class SQALA:
                     )
                 )
                 return result.scalars().all()
+
+    async def get_clan_roster(self, group_id: int):
+        async with self.async_session() as session:
+            return await session.get(ClanPlayerRoster, group_id)
+
+    async def save_clan_roster(self, group_id, platform, observed_at, members):
+        values = dict(platform=platform, observed_at=observed_at,
+                      members=json.dumps(members, ensure_ascii=False))
+        stmt = sqlite_insert(ClanPlayerRoster).values(group_id=group_id, **values)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[ClanPlayerRoster.group_id], set_=values,
+            where=ClanPlayerRoster.observed_at <= observed_at,
+        )
+        async with self.async_session() as session, session.begin():
+            await session.execute(stmt)
+
+    async def get_clan_player_links(self, group_id: int, user_ids: List[int]):
+        if not user_ids:
+            return []
+        async with self.async_session() as session:
+            result = await session.execute(select(ClanPlayerLink).where(
+                ClanPlayerLink.group_id == group_id, ClanPlayerLink.user_id.in_(user_ids)
+            ))
+            return result.scalars().all()
+
+    async def update_clan_player_links(self, group_id, user_id, add_ids, remove_ids):
+        async with self.async_session() as session, session.begin():
+            # The duplicate check and changes must see one SQLite write snapshot.
+            await session.execute(text("BEGIN IMMEDIATE"))
+            if add_ids:
+                verified = await session.execute(select(Account.viewer_id).where(
+                    Account.user_id == user_id, Account.viewer_id.in_(add_ids)
+                ))
+                if verified.first() is not None:
+                    raise LoginLinkConflict("该 QQ 已通过 PCR 登录绑定此游戏 UID")
+            if remove_ids:
+                await session.execute(delete(ClanPlayerLink).where(
+                    ClanPlayerLink.group_id == group_id, ClanPlayerLink.user_id == user_id,
+                    ClanPlayerLink.viewer_id.in_(remove_ids),
+                ))
+            if add_ids:
+                stmt = sqlite_insert(ClanPlayerLink).values([
+                    dict(group_id=group_id, user_id=user_id, viewer_id=uid)
+                    for uid in sorted(add_ids)
+                ])
+                await session.execute(stmt.on_conflict_do_nothing())
 
     async def get_member_group(self, user_id: int) -> List[ClanBattleMember]:
         async with self.async_session() as session:

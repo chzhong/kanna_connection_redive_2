@@ -3,12 +3,11 @@ from hoshino.typing import CQEvent, HoshinoBot
 
 from ..basedata import AllowLevel
 from ..database.dal import pcr_sqla
-from ..database.models import Account, ClanBattleMember
-from ..util.decorator import check_account_qqid
-from ..util.tools import get_qid
+from ..database.models import ClanBattleMember
+from ..util.tools import get_qid, other_allow
 
 help_text = """
-【绑定本群公会】将自己绑定在这个群
+【绑定本群公会】登记本群网页访问；公会已启用时不需要绑定游戏登录账号
 【删除本群公会绑定】将自己踢出公会（管理可以at别人实现踢人效果/输入qq）
 【退出公会+群号】将自己踢出公会，用于自己不在公会
 【账号权限变更+数字】0：默认，只允许本人。1：允许管理，2：任何人
@@ -53,13 +52,22 @@ async def change_account_access(bot: HoshinoBot, ev: CQEvent):
 
 
 @sv.on_fullmatch("绑定本群公会")
-@check_account_qqid
-async def bind_clan(bot: HoshinoBot, ev: CQEvent, account: Account, qq_id):
+async def bind_clan(bot: HoshinoBot, ev: CQEvent):
+    qq_id, is_other = get_qid(ev)
+    registered = await pcr_sqla.get_group_member(ev.group_id)
+    if is_other or not registered:
+        accounts = await pcr_sqla.query_account(qq_id)
+        if not accounts:
+            await bot.send(ev, "请让已绑定 PCR 登录账号的成员先初始化本群；已启用的公会可不带 @ 登记自己。")
+            return
+        if is_other and not other_allow(ev, accounts[0].allow_others):
+            await bot.send(ev, "权限不足，请让对方发送【绑定本群公会】")
+            return
     try:
         group_info = await bot.get_group_info(group_id=ev.group_id)
         group_name = group_info["group_name"]
     except Exception:
-        group_name = "环奈连结"
+        group_name = registered[0].group_name if registered else "环奈连结"
     await pcr_sqla.add_member(
         ClanBattleMember(group_id=ev.group_id, user_id=qq_id, group_name=group_name)
     )

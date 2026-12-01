@@ -215,6 +215,19 @@ class ClanBattleMember(DataBase, table=True):
     priority: Optional[int] = Field(title="权限等级", default=0)
 
 
+class ClanPlayerLink(DataBase, table=True):
+    group_id: int = Field(primary_key=True)
+    user_id: int = Field(primary_key=True)
+    viewer_id: int = Field(primary_key=True)
+
+
+class ClanPlayerRoster(DataBase, table=True):
+    group_id: int = Field(primary_key=True)
+    platform: Optional[int] = None
+    observed_at: int
+    members: str
+
+
 class BlackUnit(DataBase, table=True):
     __table_args__ = {"keep_existing": True}
     id: Optional[int] = Field(default=None, primary_key=True, title="序号")

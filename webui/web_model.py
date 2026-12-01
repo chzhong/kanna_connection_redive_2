@@ -1,5 +1,5 @@
-from typing import List, Optional
-from pydantic import BaseModel, Field, conint
+from typing import List, Literal, Optional
+from pydantic import BaseModel, Field, StrictStr, conint
 
 from ..clanbattle.boss_notice import BossNoticeLevel
 from ..clanbattle.recovery_notice import (
@@ -210,6 +210,20 @@ class GroupSummary(BaseModel):
     bot_online: bool = False
 
 
+class ClanPlayerLinkInfo(BaseModel):
+    viewer_id: str
+    name: str = ""
+    dao_count: float = 0
+    last_dao_time: int = 0
+    source: Literal["login", "group"]
+    manual: bool = False
+
+
+class ClanPlayerLinkForm(BaseModel):
+    add: List[StrictStr] = Field(default_factory=list)
+    remove: List[StrictStr] = Field(default_factory=list)
+
+
 class ClanMemberInfo(BaseModel):
     user_id: int
     nickname: str = ""
@@ -225,6 +239,8 @@ class ClanMemberInfo(BaseModel):
     platform: Optional[int] = None
     dao_count: float = 0
     last_dao_time: int = 0
+    pcr_links: List[ClanPlayerLinkInfo] = Field(default_factory=list)
+    can_edit_pcr_links: bool = False
 
 
 class GroupRoleUpdateForm(BaseModel):
@@ -428,6 +444,8 @@ class DaoInfo(BaseModel):
     damage_rate: str = ""
     score_rate: str = ""
     dao: float = 0
+    viewer_id: Optional[str] = None
+    can_correct: bool = False
 
 
 class ReportResponse(BaseModel):
@@ -438,6 +456,7 @@ class ReportResponse(BaseModel):
     all: List[DaoInfo] = []
     detail: List[DaoInfo] = []
     me: List[DaoInfo] = []
+    linked_players: List[ClanPlayerLinkInfo] = Field(default_factory=list)
 
 
 class SpecialNoticeForm(BaseModel):

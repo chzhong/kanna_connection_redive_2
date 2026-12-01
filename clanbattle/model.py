@@ -80,6 +80,8 @@ class ClanBattle:
         self.monitor_platform: Optional[int] = None
         self.monitor_viewer_id: Optional[int] = None
         self.monitor_name = ""
+        self.members: Dict[int, str] = {}
+        self.next_roster_refresh = 0
         self.recovery_started_at = None
         self.recovery_live_keys = set()
         self.recovery_kills = set()
@@ -90,6 +92,7 @@ class ClanBattle:
         self, client: BaseClient, user_id: int, bot_id: int, *, account: Optional[Account] = None
     ):
         self.loop_num += 1
+        loop_num = self.loop_num
         self.client = client
         self.bot_id = bot_id
         self.user_id = user_id
@@ -121,12 +124,13 @@ class ClanBattle:
         self.period = clan_boss_info.lap2stage(self.lap_num)
         self.refresh_latest_time(clan_battle_top)
         self.damage_correction.reset(clan_battle_top)
-        self.members: Dict[int, str] = await self.all_member()
         viewer_id = str(getattr(client, "viewer_id", ""))
         logged_in_id = int(viewer_id) if viewer_id.isdecimal() else None
         self.monitor_user_id = account.user_id if account else user_id
         self.monitor_platform = account.platform if account else None
         self.monitor_viewer_id = logged_in_id or (account.viewer_id if account else None)
+        self.members = {}
+        await self.refresh_member_roster(loop_num, force=True)
         self.monitor_name = (
             self.members.get(self.monitor_viewer_id or 0) or (account.name if account else None) or ""
         )
@@ -485,7 +489,22 @@ class ClanBattle:
 
     async def all_member(self):
         clan = await self.client.clan_info(self.clan_id)
-        return {player.viewer_id: player.name for player in clan.clan.members}
+        return {player.viewer_id: player.name for player in clan.clan.members
+                if player.viewer_id and player.viewer_id > 0}
+
+    async def refresh_member_roster(self, loop_num, *, force=False):
+        now = int(time.time())
+        if loop_num != self.loop_num or (not force and now < self.next_roster_refresh):
+            return
+        self.next_roster_refresh = now + 900
+        try:
+            members = await self.all_member()
+            if not members or loop_num != self.loop_num:
+                return
+            self.members = members
+            await pcr_sqla.save_clan_roster(self.group_id, self.monitor_platform, now, members)
+        except Exception:
+            logger.warning(f"群 {self.group_id} 刷新会战成员名单失败，将保留上次可用名单")
 
     def refresh_latest_time(self, clan_battle_top: ClanBattleTopResponse) -> int:
         self.latest_time = (
@@ -586,6 +605,7 @@ class ClanBattlePool(PoolBase):
                 await clan_info.finish_recovery_poll(clan_battle_top, sampled_at, loop_num)
             except Exception:
                 logger.exception(f"群 {clan_info.group_id} 恢复通报或保存检查点失败")
+            await clan_info.refresh_member_roster(loop_num)
             clan_info.error_count = 0
         asyncio.create_task(
             self.add_task(

@@ -3,16 +3,18 @@ import time
 from typing import Dict
 
 import nonebot
+from nonebot import MessageSegment
 from hoshino import Service, priv
 from hoshino.typing import CQEvent, HoshinoBot
 from loguru import logger
 
 from ..basedata import NoticeType
-from ..database.dal import pcr_sqla, Account, RecordDao
+from ..database.dal import pcr_date, pcr_sqla, Account, RecordDao
 from ..database.models import ClanBattleKPI, NoticeCache, SLDao
 from ..login import query
 from ..setting import ClientSetting
 from ..util.auto_boss import clan_boss_info
+from ..util.clan_identity import group_players, records_by_player
 from ..util.decorator import check_account_qqid, check_priv_adimin
 from .base import (
     format_time,
@@ -35,9 +37,7 @@ help_text = """
 【出刀监控】机器人登录账号，监视出刀情况并记录
 【催刀】栞栞谁没出满三刀
 【当前战报】本期会战出刀情况
-【我的战报 + 游戏名称】 栞栞个人出刀情况
-【今日战报 + 游戏名称】 栞栞今日个人出刀情况
-【昨日战报 + 游戏名称】 栞栞昨日个人出刀情况
+【我的战报／今日战报／昨日战报】查本人；可 @群成员，或输入游戏昵称／UID
 【出刀详情 + 出刀编号】 栞栞你这刀怎么出的（出刀编号可以通过查看个人战报获得）
 【今日出刀】今日出刀情况
 【昨日出刀】昨日出刀情况
@@ -460,35 +460,52 @@ async def get_report(bot: HoshinoBot, ev: CQEvent):
 
 @sv.on_prefix(("今日战报", "昨日战报", "我的战报"))
 async def player_report(bot: HoshinoBot, ev: CQEvent):
-    name: str = ev.message.extract_plain_text().strip()
-    if (preid := ev.prefix[:2]) == "今日":
-        day = 0
-    elif preid == "昨日":
-        day = 1
-    else:
-        day = 5
-    data = None
-    if name.isdigit():
-        data = await pcr_sqla.get_player_records(int(name), day, ev.group_id)
-    if not data:
-        members = await pcr_sqla.clanbattle_name2pcrid(ev.group_id, name)
-        if not members:
-            await bot.send(ev, "昵称错误")
-            return
-        if len(members) != 1:
-            await bot.send(
-                ev,
-                "出现重名，请使用id查询，以下是可能id"
-                + "\n".join([str(x) for x in members[:3]]),
-            )
-            return
-        pcrid = members[0]
-        data = await pcr_sqla.get_player_records(pcrid, day, ev.group_id)
-
-    if not data:
-        await bot.send(ev, "数据库为空，请确保开启出刀监控或使用正确的角色名")
+    name = ev.message.extract_plain_text().strip()
+    mentions = [str(segment.data.get("qq", "")) for segment in ev.message if segment.type == "at"]
+    if len(mentions) > 1 or (mentions and (name or not mentions[0].isascii() or not mentions[0].isdecimal())):
+        await bot.send(ev, "请只 @ 一位群成员，或输入一个游戏昵称／UID")
         return
-    await bot.send(ev, await get_plyerreport(data))
+    target = int(mentions[0]) if mentions else ev.user_id
+    if target != ev.user_id:
+        try:
+            member = await bot.get_group_member_info(group_id=ev.group_id, user_id=target, self_id=ev.self_id)
+        except Exception:
+            member = None
+        if not member:
+            await bot.send(ev, "没有找到被 @ 的群成员")
+            return
+    records = await pcr_sqla.get_all_records(ev.group_id)
+    players = await group_players(pcr_sqla, ev.group_id, records)
+    if name:
+        uid = int(name) if name.isascii() and name.isdecimal() and len(name) <= 19 else 0
+        ids = [uid] if uid in players.players else players.named_ids(name)
+        if len(ids) != 1:
+            message = ("出现重名，请使用游戏 UID 查询：" + "、".join(map(str, ids))) if ids else "本群没有找到该游戏昵称或 UID"
+            await bot.send(ev, message)
+            return
+    else:
+        accounts = await pcr_sqla.query_account(target)
+        links = await pcr_sqla.get_clan_player_links(ev.group_id, [target])
+        ids = [int(link["viewer_id"]) for link in players.linked(accounts, {row.viewer_id for row in links})]
+        if not ids:
+            await bot.send(ev, "未找到本群关联的游戏号。请在公会管理台「成员与权限」关联，或输入游戏昵称／UID。")
+            return
+    prefix = ev.prefix[:2]
+    if prefix in ("今日", "昨日"):
+        day = int(time.time()) - (86400 if prefix == "昨日" else 0)
+        start = pcr_date(day).timestamp()
+        records = [row for row in await pcr_sqla.get_day_rcords(day, ev.group_id)
+                   if start <= row.time < start + 86400]
+    grouped = records_by_player(records)
+    empty = []
+    for uid in ids:
+        label = players.describe(uid)["name"] or "游戏号"
+        if rows := grouped.get(uid):
+            await bot.send(ev, MessageSegment.text(f"{label} · UID {uid}\n") + await get_plyerreport(rows))
+        else:
+            empty.append(f"{label} · UID {uid}")
+    if empty:
+        await bot.send(ev, MessageSegment.text("\n".join(empty) + "\n所查时段暂无出刀记录"))
 
 
 @sv.on_prefix("出刀详情")
