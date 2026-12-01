@@ -2,12 +2,17 @@ from dataclasses import dataclass
 from loguru import logger
 import json
 import itertools
-from typing import Dict, List, Tuple, Union
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Dict, List, Optional, Tuple, Union
 import httpx
-from nonebot import on_startup
-from .data_model import HomeWorkData, HomeWorkDictItem
+from pydantic import ValidationError
+from .data_model import (
+    HomeWorkData, HomeWorkDictItem, build_work_cache, restore_work_cache, work_location,
+)
 from ..basedata import FilePath, stage_dict
-from ..util.tools import load_config, write_config
+from ..util.tools import load_config
 from ..util.auto_boss import clan_boss_info
 from hoshino.modules.priconne._pcr_data import CHARA_NAME
 
@@ -17,27 +22,39 @@ MAX_CALCULATE_LIMIT = 114514  # 最大计算量
 MAX_RESULT = 3  # 最大获取结果数
 MAX_QUERY = 8  # 一个boss显示几个作业
 MAX_SINGLE_BOSS = 3  # 一个阶段中一个boss显示几个作业
+# 当前会战 D/E 合并；关闭后作业查询和计分均按原阶段。
+MERGE_D_E_STAGES = True
 
 
 class ClanBattleWorkManage:
-    def __init__(self):
-        self.clanbattle_work: List[Dict[str, Dict[str, HomeWorkDictItem]]] = (
-            load_config(clanbattlework_path)
-        )
+    def __init__(self, cache_path=clanbattlework_path):
+        self.cache_path = Path(cache_path)
+        self.clanbattle_work = restore_work_cache(load_config(self.cache_path))
 
-    def get_work_by_id(self, work_id: str) -> HomeWorkDictItem:
-        work_id = work_id.upper()
-        return self.clanbattle_work[work_id[-3]][letter2stageid(work_id[0])][work_id]
+    def get_work_by_id(self, work_id: str) -> Optional[HomeWorkDictItem]:
+        location = work_location(work_id)
+        if location is None:
+            return None
+        boss, stage = location
+        return self.clanbattle_work[boss].get(stage, {}).get(work_id.upper())
 
-    def filter_by_boss(self, boss: int) -> Dict[str, Dict[str, HomeWorkDictItem]]:
-        return self.clanbattle_work[boss]
+    def filter_by_boss(self, boss: Union[int, str]) -> Dict[str, Dict[str, HomeWorkDictItem]]:
+        try:
+            order = int(boss)
+        except (TypeError, ValueError):
+            return {}
+        return self.clanbattle_work[order - 1] if 1 <= order <= 5 else {}
 
     def filter_by_stage(
-        self, stage: str, show_dict: Dict[str, Dict[str, HomeWorkDictItem]]
+        self, stage: Union[int, str], show_dict: Dict[str, Dict[str, HomeWorkDictItem]]
     ) -> Dict[str, HomeWorkDictItem]:
-        if stage.isdigit():
-            stage = letter2stageid(stage)
-        return show_dict[stage]
+        key = str(stage).upper()
+        if not key.isdecimal():
+            key = str(stage_dict.get(key, ""))
+        if MERGE_D_E_STAGES and key == "4":
+            # Keep source IDs and cache keys intact so explicit E queries still work.
+            return {**show_dict.get("4", {}), **show_dict.get("5", {})}
+        return show_dict.get(key, {})
 
     def filter_by_type(
         self, dao_type: str, show_list: Dict[str, HomeWorkDictItem]
@@ -63,66 +80,57 @@ class ClanBattleWorkManage:
         ]
 
     def work_id2units(self, work_id: str) -> List[int]:
-        return self.get_work_by_id(work_id)[work_id]["unit"]
+        work = self.get_work_by_id(work_id)
+        return work["unit"] if work else []
 
     def get_boss_work(
-        self, stage: str, boss: int, dao_type="TWS"
+        self, stage: Union[int, str], boss: Union[int, str], dao_type="TWS"
     ) -> Dict[str, HomeWorkDictItem]:  # type,T自动，W尾刀，S手动
 
         return self.filter_by_type(
             dao_type, self.filter_by_stage(stage, self.filter_by_boss(boss))
         )
 
-    async def get_clanbattlework(self):
-        boss_id = -1
-        check_id = None
-        # 获取json数据
-        clanbattle_work = [{} for _ in range(5)]
+    def _write_cache(self, cache):
+        temp_path = None
         try:
-            async with httpx.AsyncClient() as client:
+            with NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self.cache_path.parent, delete=False,
+            ) as file:
+                temp_path = Path(file.name)
+                json.dump(cache, file, ensure_ascii=False)
+            os.replace(temp_path, self.cache_path)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+
+    async def get_clanbattlework(self):
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
                 res = await client.get(
                     "https://www.caimogu.cc/gzlj/data?date=&lang=zh-cn",
                     headers={"x-requested-with": "XMLHttpRequest"},
                 )
-                data = HomeWorkData.parse_raw(res.content)
-            for work in data.data:
-                hw_id = work.id
-                stage = str(work.stage)
-                if hw_id != check_id:
-                    check_id = hw_id
-                    boss_id += 1
-                clanbattle_work[boss_id][stage] = {
-                    bosswork.sn: {
-                        "info": bosswork.info,
-                        "unit_id": bosswork.unit,
-                        "damage": bosswork.damage,
-                        "video_link": bosswork.video,
-                    }
-                    for bosswork in work.homework
-                }
-            if not clanbattle_work[0][1]:
+                res.raise_for_status()
+                data = HomeWorkData.parse_obj(res.json())
+            cache = build_work_cache(data)
+            if not any(cache):
+                logger.info("作业网暂未返回作业，保留现有缓存")
                 return False
-            write_config(clanbattlework_path, clanbattle_work)
-            self.clanbattle_work = clanbattle_work
+            self._write_cache(cache)
+            self.clanbattle_work = cache
             return True
-        except httpx.HTTPError as e:
-            logger.warning(f"HTTP error occurred: {e}")
-            return False
-        except json.JSONDecodeError as e:
-            logger.warning(f"JSON decode error occurred: {e}")
-            return False
-        except Exception as e:
-            logger.warning(f"An error occurred: {e}")
-            return False
+        except ValidationError as error:
+            errors = error.errors()
+            first = errors[0]
+            location = " -> ".join(map(str, first["loc"]))
+            logger.warning(f"作业数据校验失败（{len(errors)} 项），首项 {location}: {first['msg']}；保留现有缓存")
+        except (httpx.HTTPError, ValueError, OSError) as error:
+            logger.warning(f"刷新 Caimogu 作业失败：{error}；保留现有缓存")
+        return False
 
 
 clanbattle_work = ClanBattleWorkManage()
-
-
-# @on_startup
-async def check_msg():
-    if not await clanbattle_work.get_clanbattlework():
-        print("作业刷新失败")  # 启动就获取一次
 
 
 def type2chinese(type: str):
@@ -154,6 +162,10 @@ class TeamData:
     damage: int
     score: int
     teamid_list: List[str]
+
+
+class MissingStageRate(ValueError):
+    pass
 
 
 class TimaAxis:
@@ -263,17 +275,21 @@ class TimaAxis:
 
     def get_result(self, work_list: List[List[BossWorkDetailData]]):
         res = []
+        seen = set()
         for perm in itertools.product(*work_list):
             data = self.check_available(perm)
             if data[0]:
-                if len(res) >= MAX_CALCULATE_LIMIT:
-                    break
                 _, team = data
-                res.append(team)
+                key = tuple(team.teamid_list)
+                if key not in seen:
+                    seen.add(key)
+                    res.append(team)
+                    if len(res) >= MAX_CALCULATE_LIMIT:
+                        break
         result = self.arrange_fen_dao(res, arrange=self.set_arrange)
         return result[:MAX_RESULT]
 
-    async def check_black_unit(self, units):
+    def check_black_unit(self, units):
         return len(set(units) | set(self.black_units)) == len(units + self.black_units)
 
     def arrange_fen_dao(
@@ -293,51 +309,50 @@ class TimaAxis:
         }
 
     def get_work_list(self, works, boss, stage):
-        works = self.filter_black_work_id(works)
+        works = {code: work for code, work in self.filter_black_work_id(works).items()
+                 if self.check_black_unit(work["unit"])}
+        if not works:
+            return []
+        score_stage = int(stage)
+        if MERGE_D_E_STAGES and score_stage == 5:
+            score_stage = 4
+        try:
+            rate = clan_boss_info.get_boss_rate_by_stage(score_stage, int(boss))
+        except IndexError as error:
+            if self.set_arrange == "毛分":
+                label = stage_dict[score_stage]
+                raise MissingStageRate(f"缺少 {label} 面{boss}王计分倍率，请更新首领数据或改用【毛伤】。") from error
+            rate = 0
         return self.arrange_fen_dao(
             [
                 BossWorkDetailData(
-                    works[work_id]["unit"],
-                    works[work_id]["damage"],
-                    works[work_id]["damage"]
-                    * clan_boss_info.get_boss_rate_by_stage(int(stage), boss),
+                    work["unit"], work["damage"], work["damage"] * rate,
                     work_id,
                 )
-                for work_id in works
-                if self.check_black_unit(works[work_id]["unit"])
+                for work_id, work in works.items()
             ],
             self.set_arrange,
         )
 
     async def fen_dao(self) -> List[TeamData]:
         # 默认不计算尾刀
-        if (i := len(self.set_stage)) == 1:
-            stage = letter2stageid(self.set_stage)
-            stage_list = [stage, stage, stage]
-        elif i < len(self.all_boss):
-            return "输入错误"
+        boss_choices = [[boss] for boss in self.all_boss] or [range(1, 6)] * 3
+        if len(self.set_stage) == 1:
+            stages = self.set_stage * len(boss_choices)
+        elif len(self.set_stage) >= len(boss_choices):
+            stages = self.set_stage
         else:
-            stage_list = [letter2stageid(stages) for stages in self.set_stage]
+            return []
 
-        if len(self.all_boss) > 0:
-            work_list = [
-                self.get_work_list(
-                    clanbattle_work.get_boss_work(
-                        stage_list[index], boss, self.set_type
-                    ),
+        work_list = []
+        for stage_letter, bosses in zip(stages, boss_choices):
+            stage = letter2stageid(stage_letter)
+            candidates = []
+            for boss in bosses:
+                candidates.extend(self.get_work_list(
+                    clanbattle_work.get_boss_work(stage, boss, self.set_type),
                     boss,
                     stage,
-                )
-                for index, boss in enumerate(self.all_boss)
-            ]
-        else:
-            temp = []
-            for boss in range(1, 6):
-                temp += self.get_work_list(
-                    clanbattle_work.get_boss_work(stage_list[0], boss, self.set_type),
-                    boss,
-                    stage,
-                )
-
-            work_list = [temp, temp, temp]
+                ))
+            work_list.append(candidates)
         return self.get_result(work_list)

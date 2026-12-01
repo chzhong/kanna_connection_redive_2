@@ -1,4 +1,3 @@
-import os
 import re
 
 from nonebot import MessageSegment
@@ -9,17 +8,28 @@ from hoshino.modules.priconne._pcr_data import CHARA_NAME
 from hoshino.typing import CQEvent, HoshinoBot
 from hoshino.util import pic2b64
 
-from ..basedata import stage_dict
+from ..basedata import FilePath
 from ..util.text2img import image_draw
-from ..util.tools import load_config
+from ..util.tools import load_config, name2id, write_config
 from .create_img import team2pic
-from .timeaxis import MAX_QUERY, MAX_SINGLE_BOSS, clanbattle_work, type2chinese
+from .data_model import work_location
+from .timeaxis import (
+    MAX_QUERY, MAX_SINGLE_BOSS, MERGE_D_E_STAGES, MissingStageRate, TimaAxis,
+    clanbattle_work, type2chinese,
+)
+
+USER_DATA = FilePath.data.value / "fendao" / "user"
+PREFERENCE_FILES = {
+    "角色缺失": "unit_loss.json",
+    "角色黑名单": "unit_black.json",
+    "作业黑名单": "work_black.json",
+}
 
 helpText1 = """
 查轴指令帮助：
 查轴 [阶段] [类型] [BOSS] [作业序号]
 
-阶段：ABCD，对应公会战的四个阶段
+阶段：ABCDE，以作业网实际收录为准
 类型：T 代表自动刀，W 代表尾刀，S代表手动刀，填写多个代表都行，留空表示我全要
 BOSS：1-5，对应公会战的一至五王
 作业序号：花舞作业的序号，如‘A101’
@@ -42,12 +52,14 @@ BOSS：1-5，对应公会战的一至五王
 =============================================
 数据来源于: https://www.caimogu.cc/gzlj.html
 """.strip()
+if MERGE_D_E_STAGES:
+    helpText1 += "\n\nD/E 合并：查轴 D 同时显示 D、E 原编号作业；查轴 E 只显示 E 原编号作业。"
 
 helpText2 = """
 分刀指令帮助：
 分刀 [阶段] [毛分/毛伤] (类型) (BOSS) 
-阶段：ABCD，对应公会战的四个阶段，支持跨面，如‘CCD’，和后面boss一一对应，只填写一个默认全是这一阶段
-类型：T 代表自动刀，W 代表尾刀，S代表手动刀，填写多个代表都行，留空表示我全要
+阶段：ABCDE，支持跨面，如‘CCD’，和后面的王号一一对应；只写一个阶段时，所有刀都查该阶段
+类型：T 代表自动刀，W 代表尾刀，S代表手动刀，可组合，默认 ST（不含尾刀）
 BOSS：1-5，对应公会战的一至五王，可以‘123’或者‘12’,也可以‘555’,留空表示哪个boss无所谓
 作业序号：列表中作业的序号
 
@@ -55,13 +67,11 @@ BOSS：1-5，对应公会战的一至五王，可以‘123’或者‘12’,也�
 分刀 A 毛分
 (查询一阶段的所有分刀可能，按分数排序)
 分刀 A 毛分 T 
-(查询一阶段一王的AUTO刀所有分刀可能，按分数排序)
+(查询一阶段所有王的 AUTO 刀组合，按分数排序)
 分刀 A 毛分 T 123
 (查询一阶段的1,2,3王所有AUTO刀分刀可能，按分数排序)
-自动分刀 毛伤
-(上号根据你box自动查看你的box做出分刀，会顶号)
-自动分刀 毛伤 T
-(设置只考虑自动刀，同上)
+分刀 D 毛分 T 1
+(查 D 面一王的一刀方案，D/E 合并开启时也纳入 E 编号作业)
 注：指令示例中的空格均不可省略。
 
 【添加角色黑名单】 + 角色名称
@@ -104,10 +114,14 @@ async def query_timeaxis(bot: HoshinoBot, ev: CQEvent):
     msg = ""
 
     if re.match(r"^[A-Za-z][A-Za-z]?\d{3}$", content):
-        work_id = content
-        result = clanbattle_work.get_work_by_id(content)
+        work_id = content.upper()
+        result = clanbattle_work.get_work_by_id(work_id)
+        if result is None:
+            await bot.send(ev, f"当前缓存没有作业 {work_id}，可先发送【更新作业网缓存】。")
+            return
         info = result["info"]
-        msg += f"{work_id[0]}面{work_id[-3]}王作业" + MessageSegment.image(
+        detail = MessageSegment.text(f"{work_id[0]}面{work_id[-3]}王作业" + (f"\n{info}" if info else ""))
+        detail += MessageSegment.image(
             pic2b64(
                 await team2pic([(work_id, str(result["damage"]), result["unit"])])
             )
@@ -117,12 +131,10 @@ async def query_timeaxis(bot: HoshinoBot, ev: CQEvent):
             text = video["text"]
             url = video["url"]
             note = video["note"]
-            msg += (
-                f"{info}\n相关视频：\n{text}\n{note}\n{url}"
-                if note
-                else f"{text}\n{url}"
+            detail += MessageSegment.text(
+                "\n" + "\n".join(line for line in (text, note, url) if line)
             )
-        await bot.send(ev, msg)
+        await bot.send(ev, detail)
         return
 
     stage = "A"
@@ -131,11 +143,12 @@ async def query_timeaxis(bot: HoshinoBot, ev: CQEvent):
 
     args = content.split()
     for arg in args:
-        if arg.upper() in stage_dict:
-            stage = arg
-        elif "".join(sorted(arg.upper())) in dao_type:  # 是否包含，先排序(忽略顺序)
-            dao_type = arg
-        elif "".join(sorted(arg.upper())) in boss:
+        token = arg.upper()
+        if len(token) == 1 and token in "ABCDE":
+            stage = token
+        elif set(token) <= set("STW"):
+            dao_type = token
+        elif set(token) <= set("12345"):
             boss = arg
         else:
             await bot.send(ev, "出现无效参数，爬爬")
@@ -144,160 +157,147 @@ async def query_timeaxis(bot: HoshinoBot, ev: CQEvent):
     msg += f"{stage}面{type2chinese(dao_type)}作业"
 
     for single in boss:
+        works = clanbattle_work.get_boss_work(stage, single, dao_type)
+        if not works:
+            msg += f"\n{single}王：暂无作业"
+            continue
+        entries = [(work_id, str(work["damage"]), work["unit"]) for work_id, work in works.items()]
+        image = await team2pic(entries, max_query=MAX_SINGLE_BOSS if len(boss) > 1 else MAX_QUERY)
         msg += f"\n{single}王作业：\n" + MessageSegment.image(
-            pic2b64(
-                await team2pic(
-                    [(work_id, str(work["damage"]), work["unit"])
-                     for work_id, work in
-                     clanbattle_work.get_boss_work(
-                         stage, single, dao_type).items()
-                     ],
-                    max_query=MAX_SINGLE_BOSS if len(
-                        boss) > 1 else MAX_QUERY,
-                )
-            )
+            pic2b64(image)
         )
 
     await bot.send(ev, msg)
+
+
+def parse_split_args(content):
+    stage = "A"
+    dao_type = "ST"
+    arrange = "毛分"
+    bosses = []
+    seen = set()
+    for token in content.upper().split():
+        if re.fullmatch(r"[A-E]{1,3}", token) and "stage" not in seen:
+            stage = token
+            seen.add("stage")
+        elif token in ("毛分", "毛伤") and "arrange" not in seen:
+            arrange = token
+            seen.add("arrange")
+        elif re.fullmatch(r"[STW]{1,3}", token) and "type" not in seen:
+            dao_type = token
+            seen.add("type")
+        elif (re.fullmatch(r"[1-5]{1,3}", token) or token == "12345") and "bosses" not in seen:
+            bosses = [] if token == "12345" else [int(number) for number in token]
+            seen.add("bosses")
+        else:
+            raise ValueError("参数无效或重复，请发送【分刀帮助】。")
+    if len(stage) not in (1, len(bosses) or 3):
+        raise ValueError("跨面分刀时，阶段数应和王号数一致；不指定王号时默认三刀。")
+    return stage, arrange, dao_type, bosses
+
+
+def preference_path(user_id, kind):
+    return USER_DATA / str(int(user_id)) / PREFERENCE_FILES[kind]
+
+
+def read_preference(user_id, kind):
+    values = load_config(preference_path(user_id, kind))
+    if not isinstance(values, list):
+        return []
+    if kind == "作业黑名单":
+        return sorted({value.upper() for value in values if isinstance(value, str) and work_location(value)})
+    return sorted({int(value) for value in values if str(value).isascii() and str(value).isdecimal()})
+
+
+def describe_preference(kind, values):
+    if kind == "作业黑名单":
+        return "、".join(values)
+    return "、".join(CHARA_NAME.get(unit, [str(unit)])[0] for unit in values)
 
 
 @sv.on_prefix("分刀")
 async def fen_dao(bot, ev):
-    content: str = ev.message.extract_plain_text().strip()
-    args = content.split()
-    stage = "A"
-    dao_type = "ST"
-    arrange = "毛分"
-    boss = "12345"
-
-    for arg in args:
-        if arg.upper()[0] in stage_dict:
-            if len(arg) > 3:
-                arg = arg[:3]
-            stage = arg
-        elif arg in ["毛分", "毛伤"]:
-            arrange = arg
-        elif "".join(sorted(arg.upper())) in "STW":  # 是否包含，先排序(忽略顺序)
-            dao_type = arg
-        elif arg.isdigit():
-            boss = "".join(
-                [number for number in arg if 1 <= int(number) <= 5])[:3]
-        else:
-            await bot.send(ev, "出现无效参数，爬爬")
-            return
-
-    msg = f"{stage}面"
-
-    black_info = ""
-
-    black_list = [
-        await load_config(os.path.join(user_path, f"{ev.user_id}", f"{name}"))
-        for name in ["unit_loss.json", "unit_black.json", "work_black.json"]
-    ]
-
-    if black_list[2]:
-        black_info += f"作业黑名单：{str(black_list[2])[1:-1]}\n"
-
-    if black_list[1]:
-        black_info += (
-            f"角色黑名单：{str([CHARA_NAME[id][0] for id in black_list[1]])[1:-1]}\n"
-        )
-
-    if black_list[0]:
-        black_info += (
-            f"角色缺失：{str([CHARA_NAME[id][0] for id in black_list[0]])[1:-1]}\n"
-        )
-
-    if black_info:
-        await bot.send(ev, black_info)
-
-    boss = () if len(boss) > 3 else boss
-    msg += f"{boss}王分刀参考" if boss else "分刀参考"
-    dao = fendao(stage, arrange, set_type=dao_type, all_boss=boss)
-    dao.set_black(*black_list)
-    result = await dao.fen_dao()
-
-    if len(result) == 0:
-        await bot.send(ev, "无分刀作业，请检查角色设置和或更新作业网缓存")
+    try:
+        stage, arrange, dao_type, bosses = parse_split_args(ev.message.extract_plain_text())
+    except ValueError as error:
+        await bot.send(ev, str(error))
         return
+    loss = read_preference(ev.user_id, "角色缺失")
+    black_units = read_preference(ev.user_id, "角色黑名单")
+    black_work = read_preference(ev.user_id, "作业黑名单")
+    engine = TimaAxis(stage, arrange, set_type=dao_type, all_boss=bosses)
+    engine.set_black(loss, black_units, black_work)
+    try:
+        results = await engine.fen_dao()
+    except MissingStageRate as error:
+        await bot.send(ev, str(error))
+        return
+    if not results:
+        await bot.send(ev, "没有符合条件的分刀方案，请核对阶段、黑名单或先更新作业网缓存。")
+        return
+    boss_text = f"{''.join(map(str, bosses))}王" if bosses else ""
+    msg = MessageSegment.text(f"{stage}面{boss_text}分刀参考")
+    for kind, values in (("角色缺失", loss), ("角色黑名单", black_units), ("作业黑名单", black_work)):
+        if values:
+            msg += MessageSegment.text(f"\n{kind}：{describe_preference(kind, values)}")
 
-    for i, answer in enumerate(result):
-        total = (
-            f"伤害总计：{answer[0]}W"
-            if arrange == "毛伤"
-            else f"分数总计：{answer[1]}W"
-        )
-        msg += f"\n第{i+1}种方案，{total}\n{MessageSegment.image(pic2b64(await team2pic(await workid2unitid(answer[2]), borrow=True, unit_loss=black_list[0])))}"
+    # Resolve all work IDs before the image renderer yields to the cache refresh job.
+    plans = [
+        (answer, [(code, str(work["damage"]), work["unit"]) for code in answer.teamid_list
+                  if (work := clanbattle_work.get_work_by_id(code)) is not None])
+        for answer in results
+    ]
+    for index, (answer, entries) in enumerate(plans, 1):
+        total = f"伤害总计：{answer.damage}W" if arrange == "毛伤" else f"分数总计：{answer.score:.2f}W"
+        image = await team2pic(entries, borrow=True, unit_loss=loss)
+        msg += MessageSegment.text(f"\n第{index}种方案，{total}\n") + MessageSegment.image(pic2b64(image))
 
     await bot.send(ev, msg)
 
 
-@sv.on_prefix("添加角色缺失")
-@sv.on_prefix("添加作业黑名单")
-@sv.on_prefix("添加角色黑名单")
-async def set_black(bot, ev):
-    name1: str = ev.prefix[2:4]
-    name2: str = ev.prefix[4:6]
-    user_id = ev.user_id
-    os.makedirs(os.path.join(user_path, f"{user_id}"), exist_ok=True)
-    filename = os.path.join(
-        user_path, f"{user_id}", get_json_name(name1, name2))
-    if name1 == "作业":
-        await set_work_list(bot, ev, filename)
-    else:
-        await set_unit_list(bot, ev, filename)
-
-
-@sv.on_prefix("删除角色黑名单")
-@sv.on_prefix("删除角色缺失")
-@sv.on_prefix("删除作业黑名单")
-async def delete_black(bot, ev):
-    name1: str = ev.prefix[2:4]
-    name2: str = ev.prefix[4:6]
-    if ev.message.extract_plain_text():
-        filename = os.path.join(
-            user_path, f"{ev.user_id}", get_json_name(name1, name2))
-        if name1 == "作业":
-            await set_work_list(bot, ev, filename, delete=True)
+@sv.on_rex(r"^(添加|删除|清空|查看)(角色黑名单|角色缺失|作业黑名单)\s*(.*)$")
+async def edit_split_preference(bot: HoshinoBot, ev: CQEvent):
+    action, kind, text = ev["match"].groups()
+    text = text.strip()
+    existing = read_preference(ev.user_id, kind)
+    if action in ("查看", "清空") and text:
+        await bot.send(ev, f"【{action}{kind}】不需要额外参数。")
+        return
+    if action == "查看":
+        await bot.send(ev, f"{kind}：" + (describe_preference(kind, existing) or "无"))
+        return
+    updated = []
+    if action in ("添加", "删除"):
+        if kind == "作业黑名单":
+            selected = re.split(r"[\s,，、]+", text.upper()) if text else []
+            if not selected or any(not work_location(code) for code in selected):
+                await bot.send(ev, "请输入有效作业编号，例如 ET101。")
+                return
         else:
-            await set_unit_list(bot, ev, filename, delete=True)
-    else:
-        await bot.send(ev, "请后面加作业id/角色名", at_sender=True)
+            selected, error = name2id(text) if text else ([], "")
+            if error or not selected or any(unit <= 0 for unit in selected):
+                await bot.send(ev, error or "请输入具体角色名称。")
+                return
+        updated = sorted(set(existing) | set(selected) if action == "添加" else set(existing) - set(selected))
+    path = preference_path(ev.user_id, kind)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_config(path, updated)
+    except OSError:
+        await bot.send(ev, f"无法保存{kind}，请检查插件数据目录权限。")
+        return
+    await bot.send(ev, f"{kind}已更新：" + (describe_preference(kind, updated) or "无"))
 
 
-@sv.on_rex(r"^清空(角色|作业)(缺失|黑名单)$")
-async def clean_black(bot: HoshinoBot, ev: CQEvent):
-    match = ev["match"]
-    filename = os.path.join(
-        user_path, f"{ev.user_id}", get_json_name(
-            match.group(1), match.group(2))
-    )
-    if match.group(1) == "作业":
-        await set_work_list(bot, ev, filename, delete=True)
-    else:
-        await set_unit_list(bot, ev, filename, delete=True)
-
-
-@sv.on_rex(r"^查看(角色|作业)(缺失|黑名单)$")
-async def query_black(bot, ev):
-    match = ev["match"]
-    if config := await load_config(
-        os.path.join(
-            user_path, f"{ev.user_id}", get_json_name(
-                match.group(1), match.group(2))
-        )
-    ):
-        await bot.send(ev, str(config)[1:-1])
-    else:
-        await bot.send(ev, f"你没有设置过{match.group(1)}{match.group(2)}")
+@sv.scheduled_job("interval", minutes=60)
+async def renew_worklist():
+    await clanbattle_work.get_clanbattlework()
 
 
 @sv.on_fullmatch("更新作业网缓存")
-@sv.scheduled_job("interval", minutes=60)
-async def renew_worklist(bot: HoshinoBot = None, ev: CQEvent = None):
+async def refresh_worklist(bot: HoshinoBot, ev: CQEvent):
     check = await clanbattle_work.get_clanbattlework()
-    if bot and ev:
-        await bot.send(ev, "更新作业网缓存成功" if check else "刷新失败，可能是网络问题或者作业网此时没作业")
+    await bot.send(ev, "更新作业网缓存成功" if check else "刷新失败或作业网暂无新作业，已保留现有缓存")
 
 
 async def get_proper_team(knife: int, box: set = None, boss=[1, 2, 3, 4, 5], stage=4, axistype=[1, 2]) -> str:
@@ -433,20 +433,6 @@ async def get_proper_team(knife: int, box: set = None, boss=[1, 2, 3, 4, 5], sta
         return f'自动配刀：\n{team_outp}\n\n发送“查轴[轴号]”以获取链接等详细信息。例：查轴{battle_array[proper_team[0][0]]["sn"]}'
     else:
         return '无推荐配刀'
-
-
-@sv.on_prefix("查轴")
-async def get_timeline_detail_info(bot, ev):
-    from .clanbattle_timeaxis import get_timeaxis
-    battle_array = await get_timeaxis()
-    sn = ev.message.extract_plain_text().strip()
-    battle_array = list(filter(lambda x: x["sn"] == sn, battle_array))
-
-    if len(battle_array):
-        battle_array = battle_array[0]
-        await bot.send(ev, f'{battle_array["sn"]:<5s} {battle_array["damage"]:5d}w {" ".join([chara.fromid(unit).name for unit in battle_array["units"]])}' + '\n'.join([f'{video["text"]} {video["url"]}{(chr(10) + video["note"] + chr(10)) if len(video["note"]) else ""}' for video in battle_array["videos"]]))
-    else:
-        await bot.send(ev, f'未找到轴{sn}')
 
 
 async def _get_clan_battle_info(account_info, boss, stage, worktype) -> str:

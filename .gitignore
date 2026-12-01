@@ -28,6 +28,7 @@ data.db-*
 token.json
 settings_local.py
 /resource/data/homework_cache.json
+/resource/data/fendao/user/
 /resource/data/temp/
 
 # Local chat exports, archives and human review results
