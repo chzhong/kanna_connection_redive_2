@@ -1,8 +1,39 @@
-.vscode/*
-.vscode
-*.pyc
+# Local editor and macOS files
+.vscode/
+.idea/
+.DS_Store
+._*
+
+# Python environments, test output and caches
+/.venv/
+/venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+/htmlcov/
+
+# Local configuration and runtime data
+.env
+.env.*
+!.env.example
+!.env.*.example
 rungroup.json
 clanbattlework.json
 data.db
+data.db-*
 token.json
 settings_local.py
+/resource/data/homework_cache.json
+/resource/data/temp/
+
+# Local chat exports, archives and human review results
+/logs/
+/logs.zip
+/chat-logs.zip
+/qq-chat-archive/
+/qq-chat-archive.zip
+*.coattack-review.json
