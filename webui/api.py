@@ -31,6 +31,7 @@ from ..clanbattle.base import clanbattle_report, cuidao
 from ..clanbattle.boss_notice import BOSS_NOTICE_NAMES
 from ..clanbattle.entry_tracker import EntryTracker
 from ..clanbattle.recovery_notice import DEFAULT_RECOVERY_DETAIL, DEFAULT_RECOVERY_STATUS
+from ..clanbattle.urge import UrgeUnavailable, prepare_reminders
 from ..database.dal import CookieCache, LoginLinkConflict, SLDao, pcr_sqla
 from ..database.models import (
     Account,
@@ -2036,8 +2037,15 @@ async def start_clan_monitor(
     if not group:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "机器人未连接该群")
 
+    monitor_name = account.name or account_owner
+
     async def start_monitor():
         # Initialize and mutate the entry tracker on the same loop as QQ and polling.
+        await anywhere_send(
+            f"网页端正在登录账号，请耐心等待，当前监控玩家为{monitor_name}",
+            group_id,
+            group["self_id"],
+        )
         if group_id not in clanbattle_info:
             clanbattle_info[group_id] = ClanBattle(group_id)
         current = clanbattle_info[group_id]
@@ -2052,8 +2060,15 @@ async def start_clan_monitor(
                 )
             except Exception as error:
                 logger.error(traceback.format_exc())
+                await anywhere_send("网页端启动出刀监控失败，请查看网页提示。", group_id, group["self_id"])
                 raise HTTPException(status.HTTP_400_BAD_REQUEST, f"监控启动失败：{error}")
         loop_num = current.loop_num
+        # The first poll may run as soon as it is queued.
+        await anywhere_send(
+            f"网页端登录成功，出刀监控已启动，监控账号：{monitor_name}",
+            group_id,
+            group["self_id"],
+        )
         await clanbattle_pool.add_task(
             PrioritizedQueryItem(data=ClanbattleItem(current, loop_num))
         )
@@ -2065,13 +2080,8 @@ async def start_clan_monitor(
         group_id,
         "monitor",
         f"{group_name} 会战监控已启动",
-        f"操作人 {operator_id}，监控账号 {account.name or account_owner}",
+        f"操作人 {operator_id}，监控账号 {monitor_name}",
         f"/clans?group={group_id}&tab=operations",
-    )
-    await anywhere_send(
-        f"网页端已启动出刀监控，监控账号：{account.name or account_owner}",
-        group_id,
-        group["self_id"],
     )
     return {"message": "出刀监控已启动", "loop_num": loop_num}
 
@@ -2101,10 +2111,31 @@ async def stop_clan_monitor(
 
 @api_app.post("/groups/{group_id}/urge")
 async def urge_clan_members(
-    group_id: int, token: CookieCache = Depends(verify_cookie)
+    group_id: int, mention: bool = False, token: CookieCache = Depends(verify_cookie)
 ):
     await require_group_role(group_id, token, ROLE_FOREMAN)
     current = clanbattle_info.get(group_id)
+    if mention:
+        group = await connected_group(group_id)
+        if not group:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "机器人未连接该群")
+
+        async def group_qq_ids():
+            members, _ = await live_group_members(group_id)
+            return [member["user_id"] for member in members]
+
+        try:
+            reminders = await prepare_reminders(pcr_sqla, current, group_id, group_qq_ids)
+        except UrgeUnavailable as error:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(error)) from error
+        if not reminders:
+            return {"message": "今天所有刀都出啦，未发送 @ 提醒"}
+        try:
+            for message in reminders:
+                await get_bot().send_group_msg(self_id=group["self_id"], group_id=group_id, message=message)
+        except Exception as error:
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "发送催刀提醒失败，请检查机器人在群中的发言及 @ 权限") from error
+        return {"message": "催刀提醒已发送"}
     all_members = getattr(current, "members", {}) if current else {}
     if not all_members:
         raise HTTPException(status.HTTP_409_CONFLICT, "需要先启动会战监控获取游戏成员")

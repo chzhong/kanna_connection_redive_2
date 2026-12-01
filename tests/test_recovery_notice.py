@@ -89,10 +89,36 @@ class RecoveryPollTest(unittest.IsolatedAsyncioTestCase):
         self.db.get_recovered_records.assert_awaited_once_with(55, 10, 20)
         contents = [call.args[0] for call in self.send.await_args_list]
         self.assertEqual(len(contents), 2)
-        self.assertIn("仅补报", contents[1])
-        self.assertIn("并击破", contents[1])
-        self.assertNotIn("实时已报", contents[1])
+        self.assertIn("仅补报", contents[0])
+        self.assertIn("并击破", contents[0])
+        self.assertNotIn("实时已报", contents[0])
+        self.assertEqual(contents[1], "【恢复监控 · 首领状态】\n首领状态")
         self.assertEqual(self.db.save_monitor_checkpoint.await_count, 2)
+
+    async def test_forwarded_details_arrive_before_status_and_stop_cancels_status(self):
+        self.db.get_monitor_recovery.return_value = NS(
+            period_key="77:42", checked_at=10, status_mode=1, detail_mode=2,
+            snapshot=notice.status_snapshot(top(), 30, "D"),
+        )
+        self.db.get_recovered_records.return_value = [record(13), record(14, "另一成员", 2)]
+        order = Mock()
+        order.attach_mock(self.forward, "forward")
+        order.attach_mock(self.send, "send")
+        await self.clan.finish_recovery_poll(top(), 22, 1)
+        self.assertEqual([call[0] for call in order.mock_calls], ["forward", "send"])
+        self.assertEqual(len(self.forward.await_args.args[0]), 2)
+        self.assertIn("首领状态", self.send.await_args.args[0])
+
+        async def stop_during_forward(*args):
+            self.clan.loop_num += 1
+
+        self.clan.recovery_started_at = 20
+        self.forward.side_effect = stop_during_forward
+        self.send.reset_mock()
+        self.db.save_monitor_checkpoint.reset_mock()
+        await self.clan.finish_recovery_poll(top(), 22, 1)
+        self.send.assert_not_awaited()
+        self.db.save_monitor_checkpoint.assert_not_awaited()
 
     async def test_summary_each_and_forward_fallback(self):
         entries = [record(15), record(16), record(16, "另一成员", 2)]
@@ -130,3 +156,70 @@ class RecoveryPollTest(unittest.IsolatedAsyncioTestCase):
                 return NS(max_page=len(ordered), battle_list=ordered[index - 1])
             records, _ = await notice.recent_battle_logs(get_page, 17)
             self.assertEqual([r.battle_end_time for r in records], [17, 18, 19, 20])
+
+
+class MonitorStartNoticeTest(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def handler(path, name, scope):
+        source = ast.parse((ROOT / path).read_text(encoding="utf-8"))
+        fn = next(node for node in source.body if isinstance(node, ast.AsyncFunctionDef) and node.name == name)
+        fn.decorator_list = []
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), path, "exec"), scope)
+        return scope[name]
+
+    def stubs(self, order):
+        async def send(message, *_):
+            order.append(message)
+
+        async def login(account, *_):
+            order.append("query")
+            return account
+
+        async def initialize(*_, **kwargs):
+            order.append("init")
+
+        async def enqueue(_):
+            order.append("queue")
+
+        async def on_monitor_loop(callback):
+            return await callback()
+
+        return dict(
+            query=login, ClanBattle=lambda _: NS(loop_num=1, init=initialize),
+            clanbattle_info={}, clanbattle_pool=NS(add_task=enqueue, on_monitor_loop=on_monitor_loop),
+            ClanbattleItem=lambda *args: args, PrioritizedQueryItem=NS, anywhere_send=send,
+        )
+
+    async def test_qq_start_announces_before_queue(self):
+        order = []
+        scope = self.stubs(order)
+        scope.update(HoshinoBot=object, CQEvent=object, Account=object)
+        handler = self.handler("clanbattle/__init__.py", "clanbattle_monitor", scope)
+
+        async def qq_send(_, message):
+            order.append(message)
+
+        await handler(NS(send=qq_send), NS(group_id=55, self_id=66), NS(name="监控人"), 123)
+        self.assertIn("正在登录", order[0])
+        self.assertEqual(order[1:3], ["query", "init"])
+        self.assertIn("登录成功，开始监控", order[3])
+        self.assertEqual(order[4:], ["queue"])
+
+    async def test_web_start_announces_before_queue(self):
+        order = []
+        scope = self.stubs(order)
+        account = NS(platform=1, name="监控人")
+        scope.update(
+            MonitorStartForm=object, CookieCache=object, Depends=lambda _: None,
+            verify_cookie=None, require_game_login_confirmation=None, ROLE_FOREMAN=21, ROLE_CHAIRMAN=999,
+            require_group_role=AsyncMock(return_value=(21, None, None)),
+            pcr_sqla=NS(query_account=AsyncMock(return_value=[account])),
+            connected_group=AsyncMock(return_value={"self_id": 66}), group_display_name=AsyncMock(),
+            publish_group_notification=AsyncMock(),
+        )
+        handler = self.handler("webui/api.py", "start_clan_monitor", scope)
+        await handler(55, NS(account_user_id=123, platform=1), NS(user_id="123"))
+        self.assertIn("正在登录", order[0])
+        self.assertEqual(order[1:3], ["query", "init"])
+        self.assertIn("登录成功，出刀监控已启动", order[3])
+        self.assertEqual(order[4:], ["queue"])

@@ -28,6 +28,7 @@ from .base import (
     clanbattle_report,
 )
 from .boss_notice import BOSS_NOTICE_NAMES, parse_boss_notice_level
+from .urge import UrgeUnavailable, prepare_reminders
 
 from .kpi import kpi_report
 from .model import ClanBattle, ClanbattleItem, ClanBattlePool, PrioritizedQueryItem
@@ -36,6 +37,7 @@ help_text = """
 * “+” 表示空格
 【出刀监控】机器人登录账号，监视出刀情况并记录
 【催刀】栞栞谁没出满三刀
+【催刀提醒】工头及以上按会战日 @ 群成员提醒出刀
 【当前战报】本期会战出刀情况
 【我的战报／今日战报／昨日战报】查本人；可 @群成员，或输入游戏昵称／UID
 【出刀详情 + 出刀编号】 栞栞你这刀怎么出的（出刀编号可以通过查看个人战报获得）
@@ -110,7 +112,7 @@ async def clanbattle_monitor(
     loop_num = clan_info.loop_num
     await bot.send(
         ev,
-        f"开始监控中, 可以发送【取消出刀监控】或者顶号退出\n#监控编号HN000{loop_num}",
+        f"登录成功，开始监控。可以发送【取消出刀监控】或者顶号退出\n#监控编号HN000{loop_num}",
     )
     await clanbattle_pool.add_task(
         PrioritizedQueryItem(data=ClanbattleItem(clan_info, loop_num))
@@ -531,9 +533,32 @@ async def correct_dao(bot: HoshinoBot, ev: CQEvent):
         await bot.send(ev, "请检查你输入了正确的出刀编号")
 
 
-@sv.on_fullmatch("催刀")
+@sv.on_rex(r"^催刀(?:\s?(提醒))?$")
 async def nei_gui(bot: HoshinoBot, ev: CQEvent):
     group_id = ev.group_id
+    if ev["match"].group(1):
+        qq_level = priv.get_user_priv(ev)
+        if qq_level < priv.ADMIN:
+            member = await pcr_sqla.get_clan_member(group_id, ev.user_id) if qq_level >= priv.NORMAL else None
+            if not member or (member.priority or 0) < priv.ADMIN:
+                await bot.send(ev, "仅工头及以上可以发送催刀提醒", at_sender=True)
+                return
+
+        async def group_qq_ids():
+            try:
+                rows = await bot.get_group_member_list(group_id=group_id, self_id=ev.self_id)
+                return [row["user_id"] for row in rows]
+            except Exception:
+                return []
+
+        try:
+            reminders = await prepare_reminders(pcr_sqla, clanbattle_info.get(group_id), group_id, group_qq_ids)
+        except UrgeUnavailable as error:
+            await bot.send(ev, str(error))
+            return
+        for message in reminders or ["今天所有刀都出啦。下班下班。"]:
+            await bot.send(ev, message)
+        return
     members = {}
     if group_id not in clanbattle_info:
         await bot.send(ev, "未开启出刀监控,不显示没出刀的人")

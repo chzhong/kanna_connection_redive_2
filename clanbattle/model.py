@@ -27,7 +27,7 @@ from ..util.task_pool import PoolBase, PrioritizedQueryItemBase
 from ..util.tools import anywhere_send, send_record_forward
 from ..util.auto_boss import clan_boss_info
 from .base import find_item, format_bignum, format_precent
-from .boss_notice import boss_notice_lines
+from .boss_notice import should_send_boss_notice
 from .damage_correction import DamageCorrectionTracker, history_key
 from .entry_tracker import EntryTracker
 from .recovery_notice import (
@@ -431,12 +431,14 @@ class ClanBattle:
             self.recovery_live_keys.clear()
             recovered_kills = self.recovery_kills
             self.recovery_kills = set()
-            if should_send_status(status_mode, first=first, stage=self.period, changed=changed or bool(records)):
+            if records and detail_mode != RecoveryDetailMode.OFF:
+                await self.send_recovered_records(detail_mode, records, recovered_kills)
+            if loop_num == self.loop_num and should_send_status(
+                status_mode, first=first, stage=self.period, changed=changed or bool(records)
+            ):
                 await anywhere_send(
                     f"【恢复监控 · 首领状态】\n{self.general_boss()}", self.group_id, self.bot_id
                 )
-            if records and detail_mode != RecoveryDetailMode.OFF and loop_num == self.loop_num:
-                await self.send_recovered_records(detail_mode, records, recovered_kills)
         if loop_num == self.loop_num:
             await pcr_sqla.save_monitor_checkpoint(self.group_id, period_key, sampled_at, snapshot)
 
@@ -464,17 +466,16 @@ class ClanBattle:
         if not kills and not (previous_lap and self.lap_num > previous_lap):
             return
         level = await pcr_sqla.get_boss_notice_level(self.group_id)
-        lines = boss_notice_lines(
+        if should_send_boss_notice(
             level, previous_lap, previous_stage, self.lap_num, self.period,
             [
-                (kill.lap_num, kill.order_num, clan_boss_info.lap2stage(kill.lap_num))
+                clan_boss_info.lap2stage(kill.lap_num)
                 for kill in kills if kill.lap_num and kill.order_num
             ],
             bool(self.notice_subscribe or self.notice_tree),
-        )
-        if lines:
+        ):
             await anywhere_send(
-                "\n".join([*lines, self.general_boss()]), self.group_id, self.bot_id
+                self.general_boss(include_lap=True), self.group_id, self.bot_id
             )
 
     async def reconcile_damage(self):
@@ -513,10 +514,12 @@ class ClanBattle:
             else 0
         )
 
-    def general_boss(self) -> str:
+    def general_boss(self, *, include_lap: bool = False) -> str:
+        progress = f"{self.period}面{stage_dict[self.period]}阶段"
+        if include_lap:
+            progress += f"{self.lap_num}周目"
         return (
-            "当前进度："
-            + f"{self.period}面{stage_dict[self.period]}阶段\n"
+            f"当前进度：{progress}\n"
             + "\n".join(boss.boss_info() + ('\n' + detail if (detail := self.entries.describe(i, int(time.time()))) else '')
                         for i, boss in enumerate(self.boss, 1))
         )
@@ -596,15 +599,26 @@ class ClanBattlePool(PoolBase):
             # Damage histories can change even when a snapshot's HP does not.
             kills = await clan_info.record_change(clan_battle_top, loop_num)
             await clan_info.send_notice([NoticeType.dao.value])
+
+            async def finish_poll():
+                await clan_info.reconcile_damage()
+                try:
+                    await clan_info.finish_recovery_poll(clan_battle_top, sampled_at, loop_num)
+                except Exception:
+                    logger.exception(f"群 {clan_info.group_id} 恢复通报或保存检查点失败")
+
+            recovering = clan_info.recovery_started_at is not None
+            if recovering:
+                # Do not let a live boss status get ahead of the recovered battle reports.
+                await finish_poll()
+                if loop_num != clan_info.loop_num:
+                    return
             await clan_info.send_boss_notice(previous_lap, previous_stage, kills)
             await clan_info.send_notice(
                 [NoticeType.subscribe.value, NoticeType.tree.value, NoticeType.fighter.value]
             )
-            await clan_info.reconcile_damage()
-            try:
-                await clan_info.finish_recovery_poll(clan_battle_top, sampled_at, loop_num)
-            except Exception:
-                logger.exception(f"群 {clan_info.group_id} 恢复通报或保存检查点失败")
+            if not recovering:
+                await finish_poll()
             await clan_info.refresh_member_roster(loop_num)
             clan_info.error_count = 0
         asyncio.create_task(

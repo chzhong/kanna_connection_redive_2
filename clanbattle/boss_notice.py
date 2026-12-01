@@ -26,21 +26,17 @@ def parse_boss_notice_level(value):
     return None
 
 
-def boss_notice_lines(level, previous_lap, previous_stage, lap, stage, kills, has_reminders):
-    """Return headings for one state snapshot; kills are (lap, order, stage)."""
-    lines = []
-    announced_kills = [
-        f"{kill_lap}周目{order}王"
-        for kill_lap, order, kill_stage in kills
-        if level >= BossNoticeLevel.KILL
+def should_send_boss_notice(level, previous_lap, previous_stage, lap, stage, kills, has_reminders):
+    """Determine whether to send a snapshot; kills carry their own stages."""
+    if any(
+        level >= BossNoticeLevel.KILL
         or (level >= BossNoticeLevel.D_KILL and kill_stage == "D")
         or (level >= BossNoticeLevel.REMINDER and has_reminders)
-    ]
-    if announced_kills:
-        lines.append("首领击杀：" + "、".join(announced_kills))
-    if previous_lap and lap > previous_lap:
-        if level >= BossNoticeLevel.STAGE and previous_stage and stage != previous_stage:
-            lines.append(f"阶段切换：{previous_stage}面 → {stage}面")
-        if level >= BossNoticeLevel.LAP or (level >= BossNoticeLevel.D_LAP and stage == "D"):
-            lines.append(f"进入新周目：{stage}面{lap}周目")
-    return lines
+        for kill_stage in kills
+    ):
+        return True
+    return bool(previous_lap and lap > previous_lap and (
+        (level >= BossNoticeLevel.STAGE and previous_stage and stage != previous_stage)
+        or level >= BossNoticeLevel.LAP
+        or (level >= BossNoticeLevel.D_LAP and stage == "D")
+    ))
